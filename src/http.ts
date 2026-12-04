@@ -9,9 +9,15 @@ import {
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { createServer } from './index.js';
 import { isDirectRun } from './is-direct-run.js';
-import { SERVER_NAME, readServerVersion } from './config.js';
+import { MCP_PATH, SCIX_OAUTH_ENABLED, SERVER_NAME, readServerVersion } from './config.js';
+import {
+  OAUTH_METADATA_ROOT_PATH,
+  SCIX_OAUTH_DEFAULT_SCOPE,
+  checkOAuthConfig,
+  protectedResourceMetadata,
+  resourceMetadataUrl
+} from './oauth.js';
 
-const MCP_PATH = '/mcp';
 const HEALTH_PATH = '/healthz';
 const DEFAULT_PORT = 8000;
 const DEFAULT_HOST = '0.0.0.0';
@@ -35,6 +41,25 @@ const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
   'Access-Control-Allow-Headers': 'content-type, authorization, mcp-protocol-version',
   'Access-Control-Max-Age': '86400'
+};
+
+// With the switch on, stop now on a bad resource or issuer, not later in every app's sign-in.
+if (SCIX_OAUTH_ENABLED) {
+  checkOAuthConfig();
+}
+
+// MCP OAuth metadata paths: the one our 401 points to (…/oauth-protected-resource/mcp),
+// and the root form, which some apps try first.
+// Built only with the switch on: with it off, SCIX_MCP_RESOURCE is never parsed,
+// so a bad value cannot stop today's server from starting.
+const METADATA_PATHS: ReadonlySet<string> = SCIX_OAUTH_ENABLED
+  ? new Set([OAUTH_METADATA_ROOT_PATH, new URL(resourceMetadataUrl()).pathname])
+  : new Set();
+
+// The metadata is public and read with GET, so any origin may read it.
+const METADATA_CORS_HEADERS: Record<string, string> = {
+  ...CORS_HEADERS,
+  'Access-Control-Allow-Methods': 'GET, OPTIONS'
 };
 
 class BodyTooLargeError extends Error {}
@@ -96,8 +121,13 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   return raw ? JSON.parse(raw) : undefined;
 }
 
-function sendJson(res: ServerResponse, status: number, payload: unknown): void {
-  res.writeHead(status, { 'Content-Type': 'application/json', ...CORS_HEADERS });
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  payload: unknown,
+  extraHeaders: Record<string, string> = {}
+): void {
+  res.writeHead(status, { 'Content-Type': 'application/json', ...CORS_HEADERS, ...extraHeaders });
   res.end(JSON.stringify(payload));
 }
 
@@ -108,9 +138,16 @@ function sendRpcError(res: ServerResponse, status: number, code: number, message
 // Rejecting a request without reading its body leaves Node draining whatever the
 // client keeps sending, which bypasses MAX_BODY_BYTES entirely — an unauthorized
 // caller can make us ingest and discard gigabytes. Answer, then hang up.
-function rejectAndClose(res: ServerResponse, status: number, code: number, message: string): void {
+function
+rejectAndClose(
+  res: ServerResponse,
+  status: number,
+  code: number,
+  message: string,
+  extraHeaders: Record<string, string> = {}
+): void {
   res.setHeader('Connection', 'close');
-  res.writeHead(status, { 'Content-Type': 'application/json', ...CORS_HEADERS });
+  res.writeHead(status, { 'Content-Type': 'application/json', ...CORS_HEADERS, ...extraHeaders });
   res.end(JSON.stringify({ jsonrpc: '2.0', error: { code, message }, id: null }), () => {
     res.socket?.destroy();
   });
@@ -168,7 +205,17 @@ async function handleMcpPost(
   res: ServerResponse
 ): Promise<string | undefined> {
   const token = extractBearerToken(req);
+  if (!token && SCIX_OAUTH_ENABLED) {
+    // MCP OAuth: tell the app where to sign in (RFC 9728 §5.1) and which scope to ask for.
+    // Expose-Headers lets browser apps read WWW-Authenticate across origins.
+    rejectAndClose(res, 401, -32001, 'Sign in to SciX to use this server.', {
+      'WWW-Authenticate': `Bearer resource_metadata="${resourceMetadataUrl()}", scope="${SCIX_OAUTH_DEFAULT_SCOPE}"`,
+      'Access-Control-Expose-Headers': 'WWW-Authenticate'
+    });
+    return undefined;
+  }
   if (!token) {
+    // Switch off (today's behaviour): ask for a pasted personal token.
     rejectAndClose(
       res,
       401,
@@ -222,6 +269,20 @@ export function createRequestListener() {
       if (req.method === 'OPTIONS' && path === MCP_PATH) {
         res.writeHead(204, CORS_HEADERS);
         res.end();
+      } else if (SCIX_OAUTH_ENABLED && METADATA_PATHS.has(path)) {
+        // Only with the switch on. While off, these paths reach the 404 below,
+        // so no app tries to sign in before the gateway is ready.
+        if (req.method === 'OPTIONS') {
+          res.writeHead(204, METADATA_CORS_HEADERS);
+          res.end();
+        } else if (req.method === 'GET') {
+          sendJson(res, 200, protectedResourceMetadata(), METADATA_CORS_HEADERS);
+        } else {
+          sendJson(res, 405, { error: `${req.method} is not supported on ${path}` }, {
+            ...METADATA_CORS_HEADERS,
+            Allow: 'GET, OPTIONS'
+          });
+        }
       } else if (req.method === 'GET' && path === HEALTH_PATH) {
         sendJson(res, 200, { status: 'ok', server: SERVER_NAME, version });
       } else if (req.method === 'POST' && path === MCP_PATH) {

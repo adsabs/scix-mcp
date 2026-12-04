@@ -61,6 +61,29 @@ export const SCIX_WEB_BASE =
     ? configuredWebBase.replace(/\/+$/, '')
     : 'https://scixplorer.org';
 
+// MCP OAuth switch. Off by default: the 401 stays as today (pasted token) until
+// release stage 5, when the hosted deployment sets SCIX_OAUTH_ENABLED=true.
+export const SCIX_OAUTH_ENABLED = process.env.SCIX_OAUTH_ENABLED?.trim().toLowerCase() === 'true';
+
+// The public URL apps call. Tokens are issued for exactly this string, so it
+// must match what apps use, character for character (RFC 9728 §3.3).
+// Must equal the gateway's MCP_OAUTH_RESOURCE (apigateway/config.py).
+const configuredResource = process.env.SCIX_MCP_RESOURCE?.trim();
+export const SCIX_MCP_RESOURCE =
+  configuredResource && configuredResource.length > 0
+    ? configuredResource
+    : 'https://mcp.scixplorer.org/mcp';
+
+// The server that signs users in and issues our tokens (the api-gateway).
+// Must equal the gateway's MCP_OAUTH_ISSUER (apigateway/config.py) exactly: apps compare them.
+const configuredIssuer = process.env.SCIX_OAUTH_ISSUER?.trim();
+export const SCIX_OAUTH_ISSUER =
+  configuredIssuer && configuredIssuer.length > 0 ? configuredIssuer : 'https://scixplorer.org/v1';
+// The OAuth logic built on these three values (metadata, URLs, start-up check) is in oauth.ts.
+
+// The path this server answers MCP requests on (src/http.ts).
+export const MCP_PATH = '/mcp';
+
 export const DEFAULT_FIELDS = [
   'bibcode',
   'title',

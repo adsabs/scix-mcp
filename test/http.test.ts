@@ -7,6 +7,7 @@ import {
   type MockAdsServer,
   type RecordedRequest
 } from './helpers/mock-ads-server.js';
+import { setEnv } from './helpers/env.js';
 
 const PROTOCOL_VERSION = '2025-06-18';
 
@@ -24,11 +25,14 @@ const INITIALIZE = {
 let server: Server;
 let baseUrl: string;
 let mockAds: MockAdsServer;
-const originalApiBase = process.env.SCIX_API_BASE;
-const originalToken = process.env.SCIX_API_TOKEN;
+let restoreEnv: () => void;
 
-async function post(body: unknown, headers: Record<string, string> = {}): Promise<Response> {
-  return fetch(`${baseUrl}/mcp`, {
+async function post(
+  body: unknown,
+  headers: Record<string, string> = {},
+  url = `${baseUrl}/mcp`
+): Promise<Response> {
+  return fetch(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -45,8 +49,14 @@ function authed(token = 'caller-token'): Record<string, string> {
 
 beforeAll(async () => {
   mockAds = await startMockAdsServer();
-  process.env.SCIX_API_BASE = mockAds.url;
-  delete process.env.SCIX_API_TOKEN;
+  // OAuth vars cleared too: this group tests the switch off, whatever the shell sets.
+  restoreEnv = setEnv({
+    SCIX_API_BASE: mockAds.url,
+    SCIX_API_TOKEN: undefined,
+    SCIX_OAUTH_ENABLED: undefined,
+    SCIX_MCP_RESOURCE: undefined,
+    SCIX_OAUTH_ISSUER: undefined
+  });
 
   // Imported after the env is set: config.ts resolves SCIX_API_BASE at module
   // load, so a static import here would pin the production base URL.
@@ -61,14 +71,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await new Promise<void>((resolve) => server.close(() => resolve()));
   await mockAds.close();
-  if (originalApiBase === undefined) {
-    delete process.env.SCIX_API_BASE;
-  } else {
-    process.env.SCIX_API_BASE = originalApiBase;
-  }
-  if (originalToken !== undefined) {
-    process.env.SCIX_API_TOKEN = originalToken;
-  }
+  restoreEnv();
 });
 
 afterEach(() => {
@@ -89,6 +92,8 @@ describe('HTTP transport', () => {
     expect(response.status).toBe(401);
     const body = await response.json();
     expect(body.error.message).toContain('Authorization');
+    // MCP OAuth switch is off by default: no sign-in pointer yet
+    expect(response.headers.get('www-authenticate')).toBeNull();
   });
 
   it('rejects a malformed Authorization header', async () => {
@@ -190,6 +195,12 @@ describe('HTTP transport', () => {
 
   it('404s an unknown path', async () => {
     const response = await fetch(`${baseUrl}/`);
+
+    expect(response.status).toBe(404);
+  });
+
+  it.each(['/mcp', ''])('hides the OAuth metadata while the switch is off (path%s)', async (suffix) => {
+    const response = await fetch(`${baseUrl}/.well-known/oauth-protected-resource${suffix}`);
 
     expect(response.status).toBe(404);
   });
@@ -403,5 +414,158 @@ describe('HTTP transport', () => {
     expect(upstream.pathname).toBe('/search/query');
     expect(upstream.headers['x-client-source']).toBe('scix-mcp');
     expect(upstream.headers['user-agent']).toContain('transport=http');
+  });
+});
+
+describe('HTTP transport start-up', () => {
+  // Loads a fresh http.ts with these env vars (start-up runs at import), then restores them.
+  async function importHttpWith(env: Record<string, string | undefined>) {
+    const restoreEnv = setEnv(env);
+    vi.resetModules();
+    try {
+      return await import('../src/http.js');
+    } finally {
+      restoreEnv();
+    }
+  }
+
+  it('with the switch off, starts even if SCIX_MCP_RESOURCE is not a valid URL', async () => {
+    // Before the fix, loading http.ts threw ERR_INVALID_URL here.
+    await expect(
+      importHttpWith({ SCIX_OAUTH_ENABLED: undefined, SCIX_MCP_RESOURCE: 'not a url' })
+    ).resolves.toBeDefined();
+  });
+
+  it('with the switch on, stops at start-up and names the bad env var', async () => {
+    await expect(
+      importHttpWith({ SCIX_OAUTH_ENABLED: 'true', SCIX_MCP_RESOURCE: 'mcp.scixplorer.org/mcp' })
+    ).rejects.toThrow('SCIX_MCP_RESOURCE must be an http(s) URL');
+  });
+
+  it('with the switch on, stops at start-up on a bad issuer', async () => {
+    await expect(
+      importHttpWith({
+        SCIX_OAUTH_ENABLED: 'true',
+        SCIX_MCP_RESOURCE: 'https://mcp.scixplorer.org/mcp',
+        SCIX_OAUTH_ISSUER: 'scixplorer.org/v1'
+      })
+    ).rejects.toThrow('SCIX_OAUTH_ISSUER must look like');
+  });
+});
+
+// MCP OAuth switch on (release stage 5). config.ts reads env at module load, so
+// this group sets env, clears the module cache and starts its own server.
+describe('HTTP transport with MCP OAuth on', () => {
+  let oauthServer: Server;
+  let oauthUrl: string;
+  let metadataBase: string;
+  let restoreEnv: () => void;
+
+  beforeAll(async () => {
+    restoreEnv = setEnv({
+      SCIX_OAUTH_ENABLED: 'true',
+      SCIX_MCP_RESOURCE: 'https://mcp.scixplorer.org/mcp',
+      SCIX_OAUTH_ISSUER: 'https://qa.scixplorer.org/v1'
+    });
+    vi.resetModules();
+    const { startHttpServer } = await import('../src/http.js');
+
+    oauthServer = startHttpServer(0, '127.0.0.1');
+    await new Promise<void>((resolve) => oauthServer.once('listening', () => resolve()));
+    oauthUrl = `http://127.0.0.1:${(oauthServer.address() as AddressInfo).port}/mcp`;
+    metadataBase = oauthUrl.replace(/\/mcp$/, '/.well-known/oauth-protected-resource');
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((resolve) => oauthServer.close(() => resolve()));
+    restoreEnv();
+  });
+
+  function postNoToken(headers: Record<string, string> = {}): Promise<Response> {
+    return post(INITIALIZE, headers, oauthUrl);
+  }
+
+  it('points the app at the metadata and the mcp:read scope', async () => {
+    const response = await postNoToken();
+
+    expect(response.status).toBe(401);
+    expect(response.headers.get('www-authenticate')).toBe(
+      'Bearer resource_metadata="https://mcp.scixplorer.org/.well-known/oauth-protected-resource/mcp", scope="mcp:read"'
+    );
+  });
+
+  it('lets browser apps read the WWW-Authenticate header', async () => {
+    const response = await postNoToken();
+
+    expect(response.headers.get('access-control-expose-headers')).toBe('WWW-Authenticate');
+  });
+
+  it('says in plain words to sign in', async () => {
+    const response = await postNoToken();
+
+    const body = await response.json();
+    expect(body.error.message).toBe('Sign in to SciX to use this server.');
+  });
+
+  // A token (pasted personal token today, MCP token later) still reaches the tools:
+  // the switch only changes what happens when no token is sent.
+  it('still serves a request that carries a token', async () => {
+    const response = await post(
+      {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'search', arguments: { query: 'star' } }
+      },
+      authed('pasted-token'),
+      oauthUrl
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get('www-authenticate')).toBeNull();
+    expect(mockAds.requests.at(-1)?.headers.authorization).toBe('Bearer pasted-token');
+  });
+
+  it('answers a malformed Authorization header the same way', async () => {
+    const response = await postNoToken({ Authorization: 'Basic abc' });
+
+    expect(response.status).toBe(401);
+    expect(response.headers.get('www-authenticate')).toContain('resource_metadata=');
+  });
+
+  it.each(['/mcp', ''])('serves the metadata at the well-known path%s', async (suffix) => {
+    const response = await fetch(`${metadataBase}${suffix}`);
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get('content-type')).toBe('application/json');
+    expect(await response.json()).toEqual({
+      resource: 'https://mcp.scixplorer.org/mcp',
+      authorization_servers: ['https://qa.scixplorer.org/v1'],
+      scopes_supported: ['mcp:read', 'mcp:write'],
+      bearer_methods_supported: ['header']
+    });
+  });
+
+  it('lets any origin read the metadata', async () => {
+    const response = await fetch(`${metadataBase}/mcp`, {
+      headers: { Origin: 'https://claude.ai' }
+    });
+
+    expect(response.headers.get('access-control-allow-origin')).toBe('*');
+  });
+
+  it('answers CORS preflight on the metadata path', async () => {
+    const response = await fetch(`${metadataBase}/mcp`, { method: 'OPTIONS' });
+
+    expect(response.status).toBe(204);
+    expect(response.headers.get('access-control-allow-methods')).toBe('GET, OPTIONS');
+  });
+
+  it('rejects POST on the metadata path', async () => {
+    const response = await fetch(`${metadataBase}/mcp`, { method: 'POST' });
+
+    expect(response.status).toBe(405);
+    expect(response.headers.get('allow')).toBe('GET, OPTIONS');
+    expect(response.headers.get('access-control-allow-methods')).toBe('GET, OPTIONS');
   });
 });
