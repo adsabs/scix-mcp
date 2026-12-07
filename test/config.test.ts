@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import {
   SCIX_API_BASE,
   DEFAULT_FIELDS,
@@ -7,6 +7,7 @@ import {
   MAX_ROWS,
   getAPIKey,
 } from '../src/config.js';
+import { setEnv } from './helpers/env.js';
 
 describe('config', () => {
   const originalToken = process.env.SCIX_API_TOKEN;
@@ -62,6 +63,39 @@ describe('config', () => {
     it('throws when set to whitespace only', () => {
       process.env.SCIX_API_TOKEN = '   ';
       expect(() => getAPIKey()).toThrow(/SCIX_API_TOKEN/);
+    });
+  });
+
+  describe('MCP OAuth', () => {
+    // Defaults are read when the module loads, so clear the env vars (a developer's
+    // shell may set them) and load a fresh copy of config. Restore them afterwards.
+    async function loadDefaults() {
+      const restoreEnv = setEnv({
+        SCIX_OAUTH_ENABLED: undefined,
+        SCIX_MCP_RESOURCE: undefined,
+        SCIX_OAUTH_ISSUER: undefined
+      });
+      vi.resetModules();
+      try {
+        return await import('../src/config.js');
+      } finally {
+        restoreEnv();
+      }
+    }
+
+    it('is off by default, so the 401 stays as today', async () => {
+      const config = await loadDefaults();
+      expect(config.SCIX_OAUTH_ENABLED).toBe(false);
+    });
+
+    it('defaults the resource to the production MCP URL', async () => {
+      const config = await loadDefaults();
+      expect(config.SCIX_MCP_RESOURCE).toBe('https://mcp.scixplorer.org/mcp');
+    });
+
+    it('defaults the issuer to the production gateway', async () => {
+      const config = await loadDefaults();
+      expect(config.SCIX_OAUTH_ISSUER).toBe('https://scixplorer.org/v1');
     });
   });
 });
