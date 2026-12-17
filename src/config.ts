@@ -83,6 +83,33 @@ export const SCIX_OAUTH_ISSUER =
     : 'https://scixplorer.org/v1';
 // The OAuth logic built on these three values (metadata, URLs, start-up check) is in oauth.ts.
 
+// Our own client at the gateway, used to trade an app's MCP token for an API token
+// (RFC 8693, src/token-exchange.ts). Must equal the gateway's MCP_OAUTH_EXCHANGE_CLIENT_ID
+// and its env MCP_OAUTH_EXCHANGE_SECRET. The secret has no default: with the switch on,
+// start-up stops without it (readExchangeConfig in oauth.ts).
+const configuredClientId = process.env.SCIX_OAUTH_CLIENT_ID?.trim();
+export const SCIX_OAUTH_CLIENT_ID =
+  configuredClientId && configuredClientId.length > 0
+    ? configuredClientId
+    : 'scix-mcp';
+export const SCIX_OAUTH_CLIENT_SECRET = process.env.SCIX_OAUTH_CLIENT_SECRET?.trim() || undefined;
+
+// SCIX_PASTED_TOKEN_END_DATE: the day pasted personal API tokens stop working over HTTP.
+// - What: before this date, an app that sends a personal token (one without the scixmcp_
+//   prefix) is still served with it, as today. From this date on, it gets a 401 that asks
+//   the user to sign in with OAuth instead.
+// - Format: ISO 8601, a date (2027-03-01, read as 00:00 UTC) or a date and time with Z or
+//   an offset (2027-03-01T15:00:00Z). A value in another form stops start-up with an
+//   error. A day the month does not have is not refused: 2027-02-30 becomes 2 March.
+// - Unset or empty: no end; personal tokens keep working.
+// - Applies only with SCIX_OAUTH_ENABLED=true, and only to the HTTP server. Local stdio use
+//   with SCIX_API_TOKEN never ends.
+// - Which date (plan, step 4): the stage 5 deploy date, or 14 days after it if any app fails
+//   the T.1-T.8 tests, and never earlier than 14 days after the change is announced.
+// - Where: the scix-mcp Deployment env in BeeHive. Parsed by readExchangeConfig in oauth.ts.
+export const SCIX_PASTED_TOKEN_END_DATE =
+  process.env.SCIX_PASTED_TOKEN_END_DATE?.trim() || undefined;
+
 // The path this server answers MCP requests on (src/http.ts).
 export const MCP_PATH = '/mcp';
 

@@ -9,14 +9,32 @@ import {
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { createServer } from './index.js';
 import { isDirectRun } from './is-direct-run.js';
-import { MCP_PATH, SCIX_OAUTH_ENABLED, SERVER_NAME, readServerVersion } from './config.js';
 import {
+  MCP_PATH,
+  SCIX_OAUTH_CLIENT_SECRET,
+  SCIX_OAUTH_ENABLED,
+  SCIX_PASTED_TOKEN_END_DATE,
+  SERVER_NAME,
+  readServerVersion
+} from './config.js';
+import {
+  MCP_TOKEN_PREFIX,
   OAUTH_METADATA_ROOT_PATH,
   OAUTH_DEFAULT_SCOPE,
+  OAUTH_SCOPES_SUPPORTED,
+  TOOL_SCOPES,
+  WRITE_SCOPE,
   checkOAuthConfig,
   protectedResourceMetadata,
+  readExchangeConfig,
   resourceMetadataUrl
 } from './oauth.js';
+import {
+  ExchangeRefusedError,
+  ExchangedToken,
+  dropCachedToken,
+  exchangeToken
+} from './token-exchange.js';
 
 const HEALTH_PATH = '/healthz';
 const DEFAULT_PORT = 8000;
@@ -50,6 +68,11 @@ const METADATA_CORS_HEADERS: Record<string, string> = {
 };
 
 class BodyTooLargeError extends Error {}
+
+// Shown at and after SCIX_PASTED_TOKEN_END_DATE to a caller that sends a pasted token.
+const PASTED_TOKEN_ENDED =
+  'Personal SciX API tokens no longer work here. Remove the token from your app\'s settings ' +
+  'and click Connect to sign in, or run scix-mcp locally with SCIX_API_TOKEN.';
 
 interface RequestLog {
   method: string;
@@ -139,20 +162,109 @@ function rejectAndClose(
   });
 }
 
+// RFC 6750 §3 error_description per error code. OpenAI's Apps SDK auth docs ask for both
+// error and error_description in the _meta challenge, so ChatGPT shows its sign-in window.
+const CHALLENGE_DESCRIPTIONS = {
+  invalid_token: 'Sign in to SciX again',
+  insufficient_scope: 'This tool needs write access'
+};
+
+// MCP OAuth: the WWW-Authenticate header that sends the app to sign in (RFC 9728 §5.1,
+// RFC 6750 §3), with an error code and its description when a token was sent.
+// Expose-Headers lets browser apps read the header across origins.
+function signInChallenge(
+  error?: 'invalid_token' | 'insufficient_scope',
+  scope: string = OAUTH_DEFAULT_SCOPE
+): Record<string, string> {
+  const errorPart = error
+    ? `error="${error}", error_description="${CHALLENGE_DESCRIPTIONS[error]}", `
+    : '';
+  return {
+    'WWW-Authenticate': `Bearer ${errorPart}resource_metadata="${resourceMetadataUrl()}", scope="${scope}"`,
+    'Access-Control-Expose-Headers': 'WWW-Authenticate'
+  };
+}
+
+// The first tools/call in the body (one message or a batch) that needs mcp:write.
+function findWriteToolCall(body: unknown): { id?: unknown } | undefined {
+  const messages: unknown[] = Array.isArray(body) ? body : [body];
+  return messages.find((message): message is { id?: unknown } => {
+    if (!message || typeof message !== 'object') {
+      return false;
+    }
+    const { method, params } = message as { method?: unknown; params?: { name?: unknown } };
+    const name = params && typeof params === 'object' ? params.name : undefined;
+    return method === 'tools/call' && typeof name === 'string' && TOOL_SCOPES[name] === WRITE_SCOPE;
+  });
+}
+
+// A write tool called with a read-only sign-in: ask the app to sign in again with
+// mcp:write (step-up). The header is for apps that read HTTP; the same value in
+// _meta is for apps that only show the JSON-RPC reply.
+function sendWriteScopeNeeded(res: ServerResponse, id: unknown): void {
+  const headers = signInChallenge('insufficient_scope', OAUTH_SCOPES_SUPPORTED.join(' '));
+  sendJson(
+    res,
+    403,
+    {
+      jsonrpc: '2.0',
+      id: id ?? null,
+      result: {
+        content: [
+          {
+            type: 'text',
+            text: 'This tool needs write access. Approve it in the sign-in window to continue.'
+          }
+        ],
+        isError: true,
+        _meta: { 'mcp/www_authenticate': [headers['WWW-Authenticate']] }
+      }
+    },
+    headers
+  );
+}
+
 // Stateless: a fresh server and transport per POST, so any replica can answer
 // any request without shared or ingress-pinned session state.
+// mcpToken is set when apiToken came from the exchange: if the API then answers 401,
+// the cached API token is dropped and the reply goes out as HTTP 401, so the app
+// signs in again (the tool error alone would not tell it to).
 async function dispatchRpc(
   req: IncomingMessage,
   res: ServerResponse,
-  token: string,
-  body: unknown
+  apiToken: string,
+  body: unknown,
+  mcpToken?: string
 ): Promise<void> {
   const cancelUpstream = new AbortController();
 
+  let apiRefused = false;
+  const onUnauthorized =
+    mcpToken === undefined
+      ? undefined
+      : () => {
+          apiRefused = true;
+          dropCachedToken(mcpToken);
+        };
+  if (onUnauthorized) {
+    // The SDK transport writes the status itself; change it on its way out.
+    const writeHead = res.writeHead.bind(res) as (...args: unknown[]) => ServerResponse;
+    res.writeHead = ((statusCode: number, ...rest: unknown[]) => {
+      if (!apiRefused) {
+        return writeHead(statusCode, ...rest);
+      }
+      for (const [name, value] of Object.entries(signInChallenge('invalid_token'))) {
+        res.setHeader(name, value);
+      }
+      return writeHead(401, ...rest);
+    }) as typeof res.writeHead;
+  }
+
   const server = createServer({
-    apiToken: token,
+    apiToken,
     transport: 'http',
-    signal: cancelUpstream.signal
+    signal: cancelUpstream.signal,
+    onUnauthorized
   });
   const transport = new StreamableHTTPServerTransport({
     // Plain JSON, not SSE: every tool call here is single-shot, and JSON
@@ -186,18 +298,16 @@ async function dispatchRpc(
   await Promise.race([handled, clientGone]);
 }
 
+// pastedTokenEndTime: ms since the epoch from SCIX_PASTED_TOKEN_END_DATE; undefined = no end.
 async function handleMcpPost(
   req: IncomingMessage,
-  res: ServerResponse
+  res: ServerResponse,
+  pastedTokenEndTime: number | undefined
 ): Promise<string | undefined> {
   const token = extractBearerToken(req);
   if (!token && SCIX_OAUTH_ENABLED) {
-    // MCP OAuth: tell the app where to sign in (RFC 9728 §5.1) and which scope to ask for.
-    // Expose-Headers lets browser apps read WWW-Authenticate across origins.
-    rejectAndClose(res, 401, -32001, 'Sign in to SciX to use this server.', {
-      'WWW-Authenticate': `Bearer resource_metadata="${resourceMetadataUrl()}", scope="${OAUTH_DEFAULT_SCOPE}"`,
-      'Access-Control-Expose-Headers': 'WWW-Authenticate'
-    });
+    // MCP OAuth: tell the app where to sign in and which scope to ask for.
+    rejectAndClose(res, 401, -32001, 'Sign in to SciX to use this server.', signInChallenge());
     return undefined;
   }
   if (!token) {
@@ -209,6 +319,35 @@ async function handleMcpPost(
       'Missing or malformed Authorization header. Send "Authorization: Bearer <SciX API token>". ' +
         'Get a token from https://scixplorer.org/user/settings/token'
     );
+    return undefined;
+  }
+
+  // MCP OAuth: an MCP token is traded for an API token; any other token is a pasted
+  // personal token, refused from its end date. Both before the body is read, as above.
+  let exchanged: ExchangedToken | undefined;
+  if (SCIX_OAUTH_ENABLED && token.startsWith(MCP_TOKEN_PREFIX)) {
+    try {
+      exchanged = await exchangeToken(token);
+    } catch (error) {
+      if (error instanceof ExchangeRefusedError) {
+        rejectAndClose(
+          res,
+          401,
+          -32001,
+          'Your SciX sign-in has ended. Sign in to SciX again.',
+          signInChallenge('invalid_token')
+        );
+        return undefined;
+      }
+      // Not 401: the fault is ours or the gateway's, and a 401 would loop the app through sign-in.
+      const message = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`${JSON.stringify({ level: 'error', path: MCP_PATH, message })}\n`);
+      rejectAndClose(res, 503, -32603, 'SciX sign-in service unavailable');
+      return undefined;
+    }
+  } else if (pastedTokenEndTime !== undefined && Date.now() >= pastedTokenEndTime) {
+    // pastedTokenEndTime is set only with the switch on (createRequestListener).
+    rejectAndClose(res, 401, -32001, PASTED_TOKEN_ENDED, signInChallenge());
     return undefined;
   }
 
@@ -226,7 +365,21 @@ async function handleMcpPost(
     return undefined;
   }
 
-  await dispatchRpc(req, res, token, body);
+  // Step-up: a read-only sign-in calling a write tool. Pasted tokens: no scope check.
+  const writeCall =
+    exchanged && !exchanged.scope.split(' ').includes(WRITE_SCOPE)
+      ? findWriteToolCall(body)
+      : undefined;
+  if (writeCall) {
+    sendWriteScopeNeeded(res, writeCall.id);
+    return rpcMethodOf(body);
+  }
+
+  if (exchanged) {
+    await dispatchRpc(req, res, exchanged.apiToken, body, token);
+  } else {
+    await dispatchRpc(req, res, token, body);
+  }
   return rpcMethodOf(body);
 }
 
@@ -246,6 +399,10 @@ function oauthMetadataPaths(): ReadonlySet<string> {
 
 export function createRequestListener() {
   const metadataPaths = oauthMetadataPaths();
+  // With the switch on, a missing exchange secret or a bad end date stops start-up.
+  const pastedTokenEndTime = SCIX_OAUTH_ENABLED
+    ? readExchangeConfig(SCIX_OAUTH_CLIENT_SECRET, SCIX_PASTED_TOKEN_END_DATE)
+    : undefined;
   const version = readServerVersion();
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -287,7 +444,7 @@ export function createRequestListener() {
       } else if (req.method === 'GET' && path === HEALTH_PATH) {
         sendJson(res, 200, { status: 'ok', server: SERVER_NAME, version });
       } else if (req.method === 'POST' && path === MCP_PATH) {
-        rpcMethod = await handleMcpPost(req, res);
+        rpcMethod = await handleMcpPost(req, res, pastedTokenEndTime);
       } else if (path === MCP_PATH) {
         // Stateless: no SSE stream to open, no session to delete.
         res.setHeader('Allow', 'POST, OPTIONS');

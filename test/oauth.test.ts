@@ -1,5 +1,11 @@
 import { describe, it, expect } from 'vitest';
-import { checkOAuthConfig, protectedResourceMetadata, resourceMetadataUrl } from '../src/oauth.js';
+import {
+  TOOL_SCOPES,
+  checkOAuthConfig,
+  protectedResourceMetadata,
+  readExchangeConfig,
+  resourceMetadataUrl
+} from '../src/oauth.js';
 
 describe('oauth', () => {
   describe('resourceMetadataUrl', () => {
@@ -87,6 +93,77 @@ describe('oauth', () => {
       expect(() => checkOAuthConfig('https://mcp.scixplorer.org/mcp', issuer)).toThrow(
         'SCIX_OAUTH_ISSUER must look like'
       );
+    });
+  });
+
+  describe('readExchangeConfig', () => {
+    it('stops start-up without the exchange secret', () => {
+      // Act / Assert
+      expect(() => readExchangeConfig(undefined, undefined)).toThrow(
+        'SCIX_OAUTH_CLIENT_SECRET must be set'
+      );
+    });
+
+    it('returns no end time when no end date is set', () => {
+      // Act
+      const end = readExchangeConfig('secret', undefined);
+
+      // Assert
+      expect(end).toBeUndefined();
+    });
+
+    it.each([
+      ['2027-03-01', Date.UTC(2027, 2, 1)],
+      ['2027-03-01T00:00:00Z', Date.UTC(2027, 2, 1)],
+      ['2027-03-01T09:30Z', Date.UTC(2027, 2, 1, 9, 30)],
+      ['2027-03-01T00:00:00.500Z', Date.UTC(2027, 2, 1, 0, 0, 0, 500)],
+      ['2027-03-01T02:00:00+02:00', Date.UTC(2027, 2, 1)]
+    ])('parses end date %s', (endDate, expected) => {
+      // Act
+      const end = readExchangeConfig('secret', endDate);
+
+      // Assert
+      expect(end).toBe(expected);
+    });
+
+    it.each([
+      'March 1 2027', // Date.parse accepts it; not ISO 8601
+      '2027-03-01T00:00:00', // local time: the pod's time zone would move the end
+      '2027-13-01',
+      '2027-03-01T25:00:00Z',
+      '01/03/2027',
+      'tomorrow'
+    ])('stops start-up on end date %s', (endDate) => {
+      // Act / Assert
+      expect(() => readExchangeConfig('secret', endDate)).toThrow(
+        `SCIX_PASTED_TOKEN_END_DATE must be an ISO 8601 date`
+      );
+    });
+  });
+
+  describe('TOOL_SCOPES', () => {
+    it('gives mcp:write to exactly the 10 tools that change data, mcp:read to the other 13', () => {
+      // Arrange
+      const writeTools = [
+        'add_documents_by_query',
+        'create_library',
+        'delete_annotation',
+        'delete_library',
+        'edit_library',
+        'library_operation',
+        'manage_annotation',
+        'manage_documents',
+        'transfer_library',
+        'update_permissions'
+      ];
+
+      // Act
+      const names = Object.keys(TOOL_SCOPES);
+
+      // Assert
+      expect(names.filter((name) => TOOL_SCOPES[name] === 'mcp:write').sort()).toEqual(writeTools);
+      expect(names.filter((name) => TOOL_SCOPES[name] === 'mcp:read')).toHaveLength(13);
+      expect(names).toHaveLength(23);
     });
   });
 

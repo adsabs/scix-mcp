@@ -370,6 +370,40 @@ describe('SciXAPIClient', () => {
     });
   });
 
+  // MCP OAuth: the HTTP transport drops an exchanged token and answers the app with
+  // HTTP 401 when the API refuses the token.
+  describe('onUnauthorized', () => {
+    it('is called once, before the 401 error reaches the caller', async () => {
+      // Arrange
+      setupMockFetch({ status: 401, statusText: 'Unauthorized' });
+      const order: string[] = [];
+      const onUnauthorized = vi.fn(() => {
+        order.push('callback');
+      });
+      const client = new SciXAPIClient({ token: 'api-token', onUnauthorized });
+
+      // Act
+      await client.get('test').catch(() => order.push('error'));
+
+      // Assert
+      expect(onUnauthorized).toHaveBeenCalledTimes(1);
+      expect(order).toEqual(['callback', 'error']);
+    });
+
+    it.each([200, 403, 404, 500])('is not called on HTTP %s', async (status) => {
+      // Arrange
+      setupMockFetch({ status, body: {} });
+      const onUnauthorized = vi.fn();
+      const client = new SciXAPIClient({ token: 'api-token', onUnauthorized });
+
+      // Act
+      await client.get('test').catch(() => undefined);
+
+      // Assert
+      expect(onUnauthorized).not.toHaveBeenCalled();
+    });
+  });
+
   describe('client source header', () => {
     it('tags every request method so SciX access logs can attribute MCP traffic', async () => {
       const mockFetch = setupMockFetch({ body: {} });

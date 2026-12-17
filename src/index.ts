@@ -8,12 +8,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SciXAPIClient } from './client.js';
 import {
+  SCIX_OAUTH_ENABLED,
   SERVER_NAME,
   TransportKind,
   isAPIKeyConfigured,
   readServerVersion
 } from './config.js';
 import { isDirectRun } from './is-direct-run.js';
+import { toolSecurityMeta } from './oauth.js';
 import { search } from './tools/search.js';
 import { getFacets } from './tools/facets.js';
 import { getPaper } from './tools/paper.js';
@@ -87,6 +89,8 @@ export interface CreateServerOptions {
   apiToken?: string;
   transport?: TransportKind;
   signal?: AbortSignal;
+  // Passed to the API client: called when the API answers 401 (see SciXAPIClientOptions).
+  onUnauthorized?: () => void;
 }
 
 export function createServer(options: CreateServerOptions = {}): McpServer {
@@ -116,10 +120,18 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
       cachedClient = new SciXAPIClient({
         token: options.apiToken,
         transport: options.transport,
-        signal: options.signal
+        signal: options.signal,
+        onUnauthorized: options.onUnauthorized
       });
     }
     return cachedClient;
+  }
+
+  // Each tool's scope in tools/list (MCP OAuth). Only over HTTP with the switch on:
+  // stdio and the switch-off server publish no OAuth hints, as before.
+  const oauthOn = options.transport === 'http' && SCIX_OAUTH_ENABLED;
+  function securityMeta(name: string) {
+    return oauthOn ? toolSecurityMeta(name) : undefined;
   }
 
   server.registerTool(
@@ -127,6 +139,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     {
       description: 'Search SciX for astronomical literature. Supports full Solr query syntax including author:"Last, F.", title:keyword, abstract:keyword, year:2020-2023, and Boolean operators (AND, OR, NOT). Pass filter_query to narrow results by facet values obtained from get_facets.',
       inputSchema: SearchInputSchema,
+      _meta: securityMeta('search'),
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -150,6 +163,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     {
       description: 'Count how SciX search results break down across facets, to narrow a search. Covers author, collections, refereed, institutions, keywords, publications, bibgroups, SIMBAD objects, NED objects, award, data, Vizier tables, publication type, planetary features, UAT concepts, and year. Each returned bucket carries a ready-to-use filter_query value to pass back to search, and hierarchical facets (author, institutions, objects, award, publication type, planetary) report a child_prefix for drilling deeper.',
       inputSchema: GetFacetsInputSchema,
+      _meta: securityMeta('get_facets'),
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -173,6 +187,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     {
       description: 'Get detailed information about a specific paper by identifier: bibcode, DOI, arXiv ID, or SciX ID (scix:...).',
       inputSchema: GetPaperInputSchema,
+      _meta: securityMeta('get_paper'),
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -196,6 +211,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     {
       description: 'Get citation metrics including h-index, citation counts, and paper statistics for a list of bibcodes.',
       inputSchema: MetricsInputSchema,
+      _meta: securityMeta('get_metrics'),
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -219,6 +235,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     {
       description: 'Get papers that cite a given paper (forward citations). Accepts a bibcode, DOI, arXiv ID, or SciX ID.',
       inputSchema: CitationsInputSchema,
+      _meta: securityMeta('get_citations'),
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -242,6 +259,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     {
       description: 'Get papers referenced by a given paper (backward citations). Accepts a bibcode, DOI, arXiv ID, or SciX ID.',
       inputSchema: CitationsInputSchema,
+      _meta: securityMeta('get_references'),
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -265,6 +283,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     {
       description: 'Export citations in 23 bibliographic formats (BibTeX, AASTeX, EndNote, IEEE, MNRAS, etc.) with support for custom formatting templates.',
       inputSchema: ExportInputSchema,
+      _meta: securityMeta('export'),
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -288,6 +307,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     {
       description: 'Get all libraries for the authenticated user. Can filter by type (all, owner, collaborator).',
       inputSchema: GetLibrariesInputSchema,
+      _meta: securityMeta('get_libraries'),
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -311,6 +331,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     {
       description: 'Get details about a specific library including metadata and list of documents.',
       inputSchema: GetLibraryInputSchema,
+      _meta: securityMeta('get_library'),
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -334,6 +355,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     {
       description: 'Create a new library with optional initial documents.',
       inputSchema: CreateLibraryInputSchema,
+      _meta: securityMeta('create_library'),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -357,6 +379,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     {
       description: 'Delete a library permanently.',
       inputSchema: DeleteLibraryInputSchema,
+      _meta: securityMeta('delete_library'),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -380,6 +403,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     {
       description: 'Edit library metadata (name, description, public status). Overwrites the current values, and changing public status can expose a private library.',
       inputSchema: EditLibraryInputSchema,
+      _meta: securityMeta('edit_library'),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -403,6 +427,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     {
       description: 'Add or remove documents from a library. Removal discards the record of those documents in that library.',
       inputSchema: ManageDocumentsInputSchema,
+      _meta: securityMeta('manage_documents'),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -426,6 +451,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     {
       description: 'Add documents to a library from a SciX search query.',
       inputSchema: AddDocumentsByQueryInputSchema,
+      _meta: securityMeta('add_documents_by_query'),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -449,6 +475,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     {
       description: 'Perform set operations on libraries (union, intersection, difference, copy, empty). The empty, difference and intersection actions replace or discard the contents of the target library.',
       inputSchema: LibraryOperationInputSchema,
+      _meta: securityMeta('library_operation'),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -472,6 +499,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     {
       description: 'Get permission information for a library.',
       inputSchema: GetPermissionsInputSchema,
+      _meta: securityMeta('get_permissions'),
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -495,6 +523,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     {
       description: 'Grant or modify permissions for a user on a library. Can revoke access that an existing collaborator currently has.',
       inputSchema: UpdatePermissionsInputSchema,
+      _meta: securityMeta('update_permissions'),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -518,6 +547,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     {
       description: 'Transfer ownership of a library to another user. The current owner loses ownership and this server cannot undo it.',
       inputSchema: TransferLibraryInputSchema,
+      _meta: securityMeta('transfer_library'),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -541,6 +571,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     {
       description: 'Get annotation/note for a document in a library.',
       inputSchema: GetAnnotationInputSchema,
+      _meta: securityMeta('get_annotation'),
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -564,6 +595,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     {
       description: 'Add or update an annotation/note for a document in a library. Updating replaces the existing note content.',
       inputSchema: ManageAnnotationInputSchema,
+      _meta: securityMeta('manage_annotation'),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -587,6 +619,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     {
       description: 'Delete an annotation/note for a document in a library.',
       inputSchema: DeleteAnnotationInputSchema,
+      _meta: securityMeta('delete_annotation'),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -610,6 +643,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     {
       description: 'Search SciX help documentation for information about search syntax, features, API usage, and best practices.',
       inputSchema: SearchDocsInputSchema,
+      _meta: securityMeta('search_docs'),
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,
@@ -632,6 +666,7 @@ export function createServer(options: CreateServerOptions = {}): McpServer {
     {
       description: 'Diagnose the SciX MCP server setup: reports server name and version, the API base URL, whether an API token is configured, an authentication probe result, and the registered tool names. Takes no required arguments. Use this to distinguish setup problems (missing/invalid token, unreachable API) from ordinary API errors.',
       inputSchema: HealthCheckInputSchema,
+      _meta: securityMeta('health_check'),
       annotations: {
         readOnlyHint: true,
         destructiveHint: false,

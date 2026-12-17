@@ -1,11 +1,13 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { createServer } from '../src/index.js';
+import { TOOL_SCOPES } from '../src/oauth.js';
 import { setupMockFetch, restoreFetch } from './helpers/mockFetch.js';
+import { setEnv } from './helpers/env.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const usageGuidePath = path.join(__dirname, '..', 'USAGE_GUIDE.md');
@@ -203,6 +205,65 @@ describe('index server (McpServer over InMemoryTransport)', () => {
           .join('');
         const onDisk = await readFile(path.join(promptsDir, `${name}.md`), 'utf-8');
         expect(served, name).toBe(onDisk);
+      }
+    });
+  });
+
+  // MCP OAuth: each tool's scope (TOOL_SCOPES) drives the step-up check in http.ts and
+  // the _meta.securitySchemes apps read from tools/list.
+  describe('tool scopes', () => {
+    // config.ts reads SCIX_OAUTH_ENABLED at import: load index.ts fresh with the switch set.
+    async function listToolsWith(
+      switchValue: string | undefined,
+      transport: 'http' | 'stdio' | undefined
+    ) {
+      const restoreEnv = setEnv({ SCIX_OAUTH_ENABLED: switchValue });
+      vi.resetModules();
+      try {
+        const fresh = await import('../src/index.js');
+        const server = fresh.createServer({ transport });
+        const client = new Client({ name: 'test-client', version: '1.0' });
+        const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+        await Promise.all([client.connect(clientTransport), server.server.connect(serverTransport)]);
+        return (await client.listTools()).tools;
+      } finally {
+        restoreEnv();
+      }
+    }
+
+    it('names exactly the registered tools in TOOL_SCOPES', () => {
+      // Act
+      const names = Object.keys(TOOL_SCOPES).sort();
+
+      // Assert
+      expect(names).toEqual([...EXPECTED_TOOL_NAMES].sort());
+    });
+
+    it('publishes each tool\'s scope in _meta over HTTP with the switch on', async () => {
+      // Act
+      const tools = await listToolsWith('true', 'http');
+
+      // Assert
+      expect(tools).toHaveLength(23);
+      for (const tool of tools) {
+        expect(tool._meta, tool.name).toEqual({
+          securitySchemes: [{ type: 'oauth2', scopes: [TOOL_SCOPES[tool.name]] }]
+        });
+      }
+    });
+
+    it.each([
+      ['switch off, http', undefined, 'http' as const],
+      ['switch on, stdio', 'true', 'stdio' as const],
+      ['switch on, no transport given (stdio default)', 'true', undefined]
+    ])('publishes no _meta (%s)', async (_label, switchValue, transport) => {
+      // Act
+      const tools = await listToolsWith(switchValue, transport);
+
+      // Assert
+      expect(tools).toHaveLength(23);
+      for (const tool of tools) {
+        expect(tool._meta, tool.name).toBeUndefined();
       }
     });
   });

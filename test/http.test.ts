@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import net from 'node:net';
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
@@ -380,6 +380,22 @@ describe('HTTP transport', () => {
     writeSpy.mockRestore();
   });
 
+  it('forwards a token that looks like an MCP token unchanged while the switch is off', async () => {
+    // Arrange
+    const token = `scixmcp_${'s'.repeat(40)}`;
+
+    // Act
+    const response = await post(
+      { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'search', arguments: { query: 'star' } } },
+      authed(token)
+    );
+
+    // Assert
+    expect(response.status).toBe(200);
+    expect(mockAds.requests.map((request) => request.pathname)).toEqual(['/search/query']);
+    expect(mockAds.requests[0].headers.authorization).toBe(`Bearer ${token}`);
+  });
+
   it('scopes tokens per request rather than reusing the first caller', async () => {
     const call = (token: string) =>
       post(
@@ -444,6 +460,38 @@ describe('HTTP transport start-up', () => {
     ).rejects.toThrow('SCIX_MCP_RESOURCE must be an http(s) URL');
   });
 
+  const GOOD_OAUTH_ENV = {
+    SCIX_OAUTH_ENABLED: 'true',
+    SCIX_MCP_RESOURCE: 'https://mcp.scixplorer.org/mcp',
+    SCIX_OAUTH_ISSUER: 'https://scixplorer.org/v1'
+  };
+
+  it('with the switch on, stops at start-up without the exchange secret', async () => {
+    await expect(
+      buildServerWith({ ...GOOD_OAUTH_ENV, SCIX_OAUTH_CLIENT_SECRET: undefined })
+    ).rejects.toThrow('SCIX_OAUTH_CLIENT_SECRET must be set');
+  });
+
+  it('with the switch on, stops at start-up on a bad pasted-token end date', async () => {
+    await expect(
+      buildServerWith({
+        ...GOOD_OAUTH_ENV,
+        SCIX_OAUTH_CLIENT_SECRET: 'secret',
+        SCIX_PASTED_TOKEN_END_DATE: '1 March 2027'
+      })
+    ).rejects.toThrow('SCIX_PASTED_TOKEN_END_DATE must be an ISO 8601 date');
+  });
+
+  it('with the switch off, starts without the exchange secret and with a bad end date', async () => {
+    await expect(
+      buildServerWith({
+        SCIX_OAUTH_ENABLED: undefined,
+        SCIX_OAUTH_CLIENT_SECRET: undefined,
+        SCIX_PASTED_TOKEN_END_DATE: 'not a date'
+      })
+    ).resolves.toBeDefined();
+  });
+
   it('with the switch on, stops at start-up on a bad issuer', async () => {
     await expect(
       buildServerWith({
@@ -467,7 +515,9 @@ describe('HTTP transport with MCP OAuth on', () => {
     restoreEnv = setEnv({
       SCIX_OAUTH_ENABLED: 'true',
       SCIX_MCP_RESOURCE: 'https://mcp.scixplorer.org/mcp',
-      SCIX_OAUTH_ISSUER: 'https://qa.scixplorer.org/v1'
+      SCIX_OAUTH_ISSUER: 'https://qa.scixplorer.org/v1',
+      SCIX_OAUTH_CLIENT_SECRET: 'test-exchange-secret',
+      SCIX_PASTED_TOKEN_END_DATE: undefined
     });
     vi.resetModules();
     const { startHttpServer } = await import('../src/http.js');
@@ -569,5 +619,416 @@ describe('HTTP transport with MCP OAuth on', () => {
     expect(response.status).toBe(405);
     expect(response.headers.get('allow')).toBe('GET, OPTIONS');
     expect(response.headers.get('access-control-allow-methods')).toBe('GET, OPTIONS');
+  });
+});
+
+// MCP OAuth phase 4: MCP tokens are traded for API tokens at a fake gateway token
+// endpoint (a fetch spy); everything else reaches the mock SciX API.
+describe('HTTP transport token exchange (MCP OAuth on)', () => {
+  const SECRET = 'test-exchange-secret';
+  const RESOURCE_METADATA =
+    'https://mcp.scixplorer.org/.well-known/oauth-protected-resource/mcp';
+  const INVALID_TOKEN_CHALLENGE =
+    `Bearer error="invalid_token", error_description="Sign in to SciX again", resource_metadata="${RESOURCE_METADATA}", scope="mcp:read"`;
+  const nativeFetch = globalThis.fetch;
+
+  type GatewayReply = { status: number; body: unknown } | 'network-error';
+  let gatewayReply: GatewayReply;
+  let exchangeCalls: RequestInit[];
+  // API tokens the mock API answers with 401 (a revoked grant, say).
+  let refusedApiTokens: Set<string>;
+  // Every token and secret a test used: none may appear in any log line.
+  let secrets: string[];
+  let logged: string[];
+  let tokenCount = 0;
+
+  // A fresh MCP token per test, so the module-level cache never links two tests.
+  function newMcpToken(): string {
+    tokenCount += 1;
+    const token = `scixmcp_${String(tokenCount).padStart(40, 'x')}`;
+    secrets.push(token);
+    return token;
+  }
+
+  function grant(scope = 'mcp:read', apiToken = `api${String(tokenCount).padStart(37, 'y')}`) {
+    secrets.push(apiToken);
+    return { status: 200, body: { access_token: apiToken, token_type: 'Bearer', expires_in: 3600, scope } };
+  }
+
+  function toolCall(name: string, args: Record<string, unknown>, id = 11) {
+    return { jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } };
+  }
+
+  async function startServerWith(env: Record<string, string | undefined>) {
+    const restore = setEnv({
+      SCIX_OAUTH_ENABLED: 'true',
+      SCIX_MCP_RESOURCE: 'https://mcp.scixplorer.org/mcp',
+      SCIX_OAUTH_ISSUER: 'https://qa.scixplorer.org/v1',
+      SCIX_OAUTH_CLIENT_ID: undefined,
+      SCIX_OAUTH_CLIENT_SECRET: SECRET,
+      SCIX_PASTED_TOKEN_END_DATE: undefined,
+      ...env
+    });
+    vi.resetModules();
+    try {
+      const { startHttpServer } = await import('../src/http.js');
+      const started = startHttpServer(0, '127.0.0.1');
+      await new Promise<void>((resolve) => started.once('listening', () => resolve()));
+      return {
+        url: `http://127.0.0.1:${(started.address() as AddressInfo).port}/mcp`,
+        close: () => new Promise<void>((resolve) => started.close(() => resolve()))
+      };
+    } finally {
+      restore();
+    }
+  }
+
+  let exchangeServer: Awaited<ReturnType<typeof startServerWith>>;
+  let fetchSpy: ReturnType<typeof vi.spyOn>;
+  let stdoutSpy: ReturnType<typeof vi.spyOn>;
+  let stderrSpy: ReturnType<typeof vi.spyOn>;
+
+  beforeAll(async () => {
+    exchangeServer = await startServerWith({});
+    fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input instanceof Request ? input.url : input);
+      if (url === `${mockAds.url}/oauth/token`) {
+        exchangeCalls.push(init ?? {});
+        if (gatewayReply === 'network-error') {
+          throw new TypeError('fetch failed');
+        }
+        return new Response(JSON.stringify(gatewayReply.body), {
+          status: gatewayReply.status,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+      const authorization = (init?.headers as Record<string, string> | undefined)?.Authorization;
+      if (url.startsWith(mockAds.url) && refusedApiTokens.has(authorization?.slice(7) ?? '')) {
+        return new Response(JSON.stringify({ error: 'invalid token' }), { status: 401 });
+      }
+      return nativeFetch(input, init);
+    });
+  });
+
+  afterAll(async () => {
+    fetchSpy.mockRestore();
+    await exchangeServer.close();
+  });
+
+  beforeEach(() => {
+    secrets = [SECRET];
+    gatewayReply = grant();
+    exchangeCalls = [];
+    refusedApiTokens = new Set();
+    logged = [];
+    const capture = (chunk: unknown) => {
+      logged.push(String(chunk));
+      return true;
+    };
+    stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(capture);
+    stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(capture);
+  });
+
+  // Spec test 9: no MCP token, API token or client secret in any stdout/stderr line.
+  afterEach(() => {
+    stdoutSpy.mockRestore();
+    stderrSpy.mockRestore();
+    const output = logged.join('');
+    for (const secret of secrets) {
+      expect(output).not.toContain(secret);
+    }
+  });
+
+  it('trades an MCP token at the gateway and calls the API with the API token', async () => {
+    // Arrange
+    const mcpToken = newMcpToken();
+    gatewayReply = grant('mcp:read', 'exchanged-api-token-1');
+
+    // Act
+    const response = await post(toolCall('search', { query: 'star' }), authed(mcpToken), exchangeServer.url);
+
+    // Assert
+    expect(response.status).toBe(200);
+    expect(exchangeCalls).toHaveLength(1);
+    const headers = exchangeCalls[0].headers as Record<string, string>;
+    expect(headers.Authorization).toBe(`Basic ${Buffer.from(`scix-mcp:${SECRET}`).toString('base64')}`);
+    expect(new URLSearchParams(String(exchangeCalls[0].body)).get('subject_token')).toBe(mcpToken);
+    expect(mockAds.requests.map((request) => request.headers.authorization)).toEqual([
+      'Bearer exchanged-api-token-1'
+    ]);
+  });
+
+  it('reuses the cached API token on the next request', async () => {
+    // Arrange
+    const mcpToken = newMcpToken();
+    gatewayReply = grant('mcp:read', 'exchanged-api-token-2');
+    await post(toolCall('search', { query: 'star' }), authed(mcpToken), exchangeServer.url);
+
+    // Act
+    const response = await post(toolCall('search', { query: 'galaxy' }), authed(mcpToken), exchangeServer.url);
+
+    // Assert
+    expect(response.status).toBe(200);
+    expect(exchangeCalls).toHaveLength(1);
+    expect(mockAds.requests.map((request) => request.headers.authorization)).toEqual([
+      'Bearer exchanged-api-token-2',
+      'Bearer exchanged-api-token-2'
+    ]);
+  });
+
+  it('forwards a pasted personal token unchanged, with no exchange', async () => {
+    // Arrange
+    secrets.push('pasted-personal-token');
+
+    // Act
+    const response = await post(
+      toolCall('search', { query: 'star' }),
+      authed('pasted-personal-token'),
+      exchangeServer.url
+    );
+
+    // Assert
+    expect(response.status).toBe(200);
+    expect(exchangeCalls).toHaveLength(0);
+    expect(mockAds.requests[0].headers.authorization).toBe('Bearer pasted-personal-token');
+  });
+
+  it('answers 401 invalid_token when the gateway refuses the MCP token', async () => {
+    // Arrange
+    gatewayReply = { status: 400, body: { error: 'invalid_grant' } };
+
+    // Act
+    const response = await post(INITIALIZE, authed(newMcpToken()), exchangeServer.url);
+
+    // Assert
+    expect(response.status).toBe(401);
+    expect(response.headers.get('www-authenticate')).toBe(INVALID_TOKEN_CHALLENGE);
+    expect(response.headers.get('access-control-expose-headers')).toBe('WWW-Authenticate');
+    expect((await response.json()).error.code).toBe(-32001);
+    expect(mockAds.requests).toHaveLength(0);
+  });
+
+  it.each([
+    ['a gateway 500', { status: 500, body: { error: 'server_error' } }],
+    ['invalid_client (secrets differ)', { status: 401, body: { error: 'invalid_client' } }],
+    ['a network error', 'network-error']
+  ] as Array<[string, GatewayReply]>)('answers 503, not 401, on %s', async (_label, reply) => {
+    // Arrange
+    gatewayReply = reply;
+
+    // Act
+    const response = await post(INITIALIZE, authed(newMcpToken()), exchangeServer.url);
+
+    // Assert
+    expect(response.status).toBe(503);
+    expect(response.headers.get('www-authenticate')).toBeNull();
+    expect((await response.json()).error).toEqual({
+      code: -32603,
+      message: 'SciX sign-in service unavailable'
+    });
+    expect(mockAds.requests).toHaveLength(0);
+    expect(logged.some((line) => line.includes('"level":"error"'))).toBe(true);
+  });
+
+  it('answers HTTP 401 and drops the cached token when the API refuses the API token', async () => {
+    // Arrange
+    const mcpToken = newMcpToken();
+    gatewayReply = grant('mcp:read', 'revoked-api-token');
+    refusedApiTokens.add('revoked-api-token');
+
+    // Act
+    const first = await post(toolCall('search', { query: 'star' }, 21), authed(mcpToken), exchangeServer.url);
+    gatewayReply = grant('mcp:read', 'new-api-token');
+    const second = await post(toolCall('search', { query: 'star' }, 22), authed(mcpToken), exchangeServer.url);
+
+    // Assert
+    expect(first.status).toBe(401);
+    expect(first.headers.get('www-authenticate')).toBe(INVALID_TOKEN_CHALLENGE);
+    expect(first.headers.get('access-control-expose-headers')).toBe('WWW-Authenticate');
+    const body = await first.json();
+    expect(body.id).toBe(21);
+    expect(body.result.isError).toBe(true);
+    expect(second.status).toBe(200);
+    expect(exchangeCalls).toHaveLength(2);
+  });
+
+  it('keeps HTTP 200 for a pasted token the API refuses (tool error only, as today)', async () => {
+    // Arrange
+    secrets.push('refused-pasted-token');
+    refusedApiTokens.add('refused-pasted-token');
+
+    // Act
+    const response = await post(
+      toolCall('search', { query: 'star' }),
+      authed('refused-pasted-token'),
+      exchangeServer.url
+    );
+
+    // Assert
+    expect(response.status).toBe(200);
+    expect(response.headers.get('www-authenticate')).toBeNull();
+    expect((await response.json()).result.isError).toBe(true);
+  });
+
+  it('asks for write access (403) when a read-only sign-in calls a write tool', async () => {
+    // Arrange
+    const mcpToken = newMcpToken();
+    gatewayReply = grant('mcp:read');
+    const challenge =
+      `Bearer error="insufficient_scope", error_description="This tool needs write access", resource_metadata="${RESOURCE_METADATA}", scope="mcp:read mcp:write"`;
+
+    // Act
+    const response = await post(
+      toolCall('create_library', { name: 'New' }, 31),
+      authed(mcpToken),
+      exchangeServer.url
+    );
+
+    // Assert
+    expect(response.status).toBe(403);
+    expect(response.headers.get('www-authenticate')).toBe(challenge);
+    expect(response.headers.get('access-control-expose-headers')).toBe('WWW-Authenticate');
+    expect(await response.json()).toEqual({
+      jsonrpc: '2.0',
+      id: 31,
+      result: {
+        content: [
+          {
+            type: 'text',
+            text: 'This tool needs write access. Approve it in the sign-in window to continue.'
+          }
+        ],
+        isError: true,
+        _meta: { 'mcp/www_authenticate': [challenge] }
+      }
+    });
+    expect(mockAds.requests).toHaveLength(0);
+  });
+
+  it('finds a write tool call inside a batch', async () => {
+    // Arrange
+    const mcpToken = newMcpToken();
+    gatewayReply = grant('mcp:read');
+
+    // Act
+    const response = await post(
+      [toolCall('search', { query: 'star' }, 41), toolCall('delete_library', { id: 'deletableLibId' }, 42)],
+      authed(mcpToken),
+      exchangeServer.url
+    );
+
+    // Assert
+    expect(response.status).toBe(403);
+    expect((await response.json()).id).toBe(42);
+    expect(mockAds.requests).toHaveLength(0);
+  });
+
+  it('runs a write tool when the sign-in has mcp:write', async () => {
+    // Arrange
+    const mcpToken = newMcpToken();
+    gatewayReply = grant('mcp:read mcp:write', 'write-api-token');
+
+    // Act
+    const response = await post(
+      toolCall('create_library', { name: 'New' }),
+      authed(mcpToken),
+      exchangeServer.url
+    );
+
+    // Assert
+    expect(response.status).toBe(200);
+    expect((await response.json()).result.isError).toBeFalsy();
+    expect(mockAds.requests.map((request) => [request.method, request.pathname])).toEqual([
+      ['POST', '/biblib/libraries']
+    ]);
+  });
+
+  it('runs a write tool for a pasted token (no scope check)', async () => {
+    // Arrange
+    secrets.push('pasted-writer-token');
+
+    // Act
+    const response = await post(
+      toolCall('create_library', { name: 'New' }),
+      authed('pasted-writer-token'),
+      exchangeServer.url
+    );
+
+    // Assert
+    expect(response.status).toBe(200);
+    expect(mockAds.requests.map((request) => request.pathname)).toEqual(['/biblib/libraries']);
+  });
+
+  it('lets a read-only sign-in list tools and call read tools', async () => {
+    // Arrange
+    const mcpToken = newMcpToken();
+    gatewayReply = grant('mcp:read');
+
+    // Act
+    const list = await post({ jsonrpc: '2.0', id: 51, method: 'tools/list', params: {} }, authed(mcpToken), exchangeServer.url);
+    const read = await post(toolCall('get_libraries', {}), authed(mcpToken), exchangeServer.url);
+
+    // Assert
+    expect(list.status).toBe(200);
+    const tools: Array<{ name: string; _meta?: unknown }> = (await list.json()).result.tools;
+    expect(tools.find((tool) => tool.name === 'delete_library')?._meta).toEqual({
+      securitySchemes: [{ type: 'oauth2', scopes: ['mcp:write'] }]
+    });
+    expect(read.status).toBe(200);
+  });
+
+  describe('pasted-token end date', () => {
+    it.each([
+      ['has passed', '2020-01-01', 401],
+      ['is in the future', '2999-01-01', 200]
+    ])('when the end date %s, a pasted token gets %s', async (_label, endDate, status) => {
+      // Arrange
+      const server = await startServerWith({ SCIX_PASTED_TOKEN_END_DATE: endDate });
+      secrets.push('pasted-dated-token');
+
+      // Act
+      const response = await post(
+        toolCall('search', { query: 'star' }),
+        authed('pasted-dated-token'),
+        server.url
+      );
+      await server.close();
+
+      // Assert
+      expect(response.status).toBe(status);
+    });
+
+    it('tells the user to sign in, with a challenge without an error code', async () => {
+      // Arrange
+      const server = await startServerWith({ SCIX_PASTED_TOKEN_END_DATE: '2020-01-01' });
+      secrets.push('pasted-old-token');
+
+      // Act
+      const response = await post(INITIALIZE, authed('pasted-old-token'), server.url);
+      await server.close();
+
+      // Assert
+      expect(response.headers.get('www-authenticate')).toBe(
+        `Bearer resource_metadata="${RESOURCE_METADATA}", scope="mcp:read"`
+      );
+      expect((await response.json()).error.message).toBe(
+        "Personal SciX API tokens no longer work here. Remove the token from your app's settings " +
+          'and click Connect to sign in, or run scix-mcp locally with SCIX_API_TOKEN.'
+      );
+      expect(mockAds.requests).toHaveLength(0);
+    });
+
+    it('still accepts MCP tokens after the end date', async () => {
+      // Arrange
+      const server = await startServerWith({ SCIX_PASTED_TOKEN_END_DATE: '2020-01-01' });
+
+      // Act
+      const response = await post(toolCall('search', { query: 'star' }), authed(newMcpToken()), server.url);
+      await server.close();
+
+      // Assert
+      expect(response.status).toBe(200);
+      expect(exchangeCalls).toHaveLength(1);
+    });
   });
 });
