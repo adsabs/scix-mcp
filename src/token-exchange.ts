@@ -35,6 +35,11 @@ export class ExchangeUnavailableError extends Error {}
 // Keyed by the SHA-256 of the MCP token, so a heap dump holds no raw MCP tokens.
 const cache = new Map<string, ExchangedToken>();
 
+// Exchanges still waiting for the gateway, by the same key. Parallel first calls with one
+// MCP token share one exchange, so they make one API token, not one each (dev stress test,
+// 18 Dec 2026: 20 parallel first calls made 20 API tokens). Removed when it settles.
+const inFlight = new Map<string, Promise<ExchangedToken>>();
+
 function cacheKey(mcpToken: string): string {
   return createHash('sha256').update(mcpToken).digest('hex');
 }
@@ -50,6 +55,23 @@ export async function exchangeToken(mcpToken: string): Promise<ExchangedToken> {
     return hit;
   }
 
+  // Another request with this MCP token is already at the gateway: wait for its result
+  // (or its error) instead of making a second API token.
+  const running = inFlight.get(key);
+  if (running) {
+    return running;
+  }
+  const pending = exchangeAndStore(key, mcpToken);
+  inFlight.set(key, pending);
+  try {
+    return await pending;
+  } finally {
+    inFlight.delete(key);
+  }
+}
+
+// One exchange at the gateway; a success goes into the cache.
+async function exchangeAndStore(key: string, mcpToken: string): Promise<ExchangedToken> {
   const fresh = await requestExchange(mcpToken);
   const now = Date.now();
   // Remove dead entries here, so the map holds no old tokens without a timer.

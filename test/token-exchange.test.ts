@@ -242,6 +242,53 @@ describe('exchangeToken cache', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  it('shares one gateway call among parallel requests for the same MCP token', async () => {
+    // Arrange: the gateway answers only when the test says so, so all 20 requests overlap
+    let answer: (reply: Response) => void = () => undefined;
+    fetchMock.mockImplementation(() => new Promise<Response>((resolve) => (answer = resolve)));
+
+    // Act
+    const requests = Array.from({ length: 20 }, () => exchange.exchangeToken(MCP_TOKEN));
+    await Promise.resolve();
+    answer(grantReply());
+    const results = await Promise.all(requests);
+
+    // Assert
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(results.every((result) => result.apiToken === API_TOKEN)).toBe(true);
+  });
+
+  it('gives every waiting request the shared error, and the next request tries again', async () => {
+    // Arrange
+    let answer: (reply: Response) => void = () => undefined;
+    fetchMock.mockImplementationOnce(() => new Promise<Response>((resolve) => (answer = resolve)));
+
+    // Act
+    const requests = Array.from({ length: 5 }, () =>
+      exchange.exchangeToken(MCP_TOKEN).then(
+        () => 'ok',
+        (error: unknown) => error
+      )
+    );
+    await Promise.resolve();
+    answer(jsonReply(500, {}));
+    const outcomes = await Promise.all(requests);
+    const retry = await exchange.exchangeToken(MCP_TOKEN);
+
+    // Assert
+    expect(outcomes.every((outcome) => outcome instanceof exchange.ExchangeUnavailableError)).toBe(true);
+    expect(retry.apiToken).toBe(API_TOKEN);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not share an exchange between different MCP tokens', async () => {
+    // Act
+    await Promise.all([exchange.exchangeToken(MCP_TOKEN), exchange.exchangeToken(OTHER_MCP_TOKEN)]);
+
+    // Assert
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it('does not store a failed exchange', async () => {
     // Arrange
     fetchMock.mockImplementationOnce(async () => jsonReply(500, {}));
