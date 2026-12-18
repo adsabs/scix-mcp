@@ -150,6 +150,9 @@ export interface SciXAPIClientOptions {
   // Aborted by the HTTP transport on caller disconnect, so an abandoned
   // request doesn't keep running against the caller's rate limit.
   signal?: AbortSignal;
+  // Called when the API answers 401, before the error is thrown. The HTTP transport
+  // uses it to drop an exchanged token and answer the app with HTTP 401.
+  onUnauthorized?: () => void;
 }
 
 export class SciXAPIClient {
@@ -157,6 +160,7 @@ export class SciXAPIClient {
   private baseURL: string;
   private userAgent: string;
   private signal?: AbortSignal;
+  private onUnauthorized?: () => void;
 
   constructor(options: SciXAPIClientOptions = {}) {
     const provided = options.token?.trim();
@@ -164,6 +168,7 @@ export class SciXAPIClient {
     this.baseURL = SCIX_API_BASE;
     this.userAgent = buildUserAgent(options.transport ?? 'stdio');
     this.signal = options.signal;
+    this.onUnauthorized = options.onUnauthorized;
   }
 
   async get<T = unknown>(endpoint: string, params?: Record<string, unknown>): Promise<T> {
@@ -249,6 +254,9 @@ export class SciXAPIClient {
       const text = await response.text();
 
       if (!response.ok) {
+        if (response.status === 401) {
+          this.onUnauthorized?.();
+        }
         const parsedErrorBody = this.safeParseJson(text);
         const rateLimit: RateLimitHeaders = {
           limit: response.headers?.get(RATE_LIMIT.HEADERS.LIMIT) ?? null,

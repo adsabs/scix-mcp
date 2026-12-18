@@ -67,9 +67,22 @@ the caller's, and requests without one get a 401:
 Authorization: Bearer <your SciX API token>
 ```
 
-Tool calls act as the calling user and spend that user's rate limit. Clients
-that cannot set the header (ChatGPT connectors, which need OAuth or no auth)
-cannot use this endpoint.
+Tool calls act as the calling user and spend that user's rate limit.
+
+With `SCIX_OAUTH_ENABLED=true` (the hosted deployment), apps sign in instead:
+the 401 points the app to the SciX sign-in, the user approves read access (and
+write access the first time a tool changes a library), and the app sends the
+token it gets. The server trades that token at the API gateway for a short API
+token for the same user (RFC 8693), so no personal token is pasted. This needs
+`SCIX_OAUTH_CLIENT_SECRET` (start-up stops without it; it must equal the
+gateway's env `MCP_OAUTH_EXCHANGE_SECRET`) and optionally
+`SCIX_OAUTH_CLIENT_ID` (default `scix-mcp`).
+
+A pasted personal token keeps working until the announced end date,
+`SCIX_PASTED_TOKEN_END_DATE` (ISO 8601, e.g. `2027-03-01`; unset = no end).
+From that date it gets a 401 that asks the user to click Connect and sign in.
+To keep using a personal token after that date, run scix-mcp locally over
+stdio with `SCIX_API_TOKEN`.
 
 ## Example Prompts
 
